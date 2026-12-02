@@ -1,0 +1,254 @@
+"""Offline conformance tests for the separate QA coverage contract."""
+
+import hashlib
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from ugh_audit.qa_audit import run_qa_audit
+
+
+CONTRACT = "qa_core_coverage_v1"
+MODEL = "claude-sonnet-4-6"
+PROMPT_SHA256 = "c76d9814d9b06ed9c71dad314acdbc34fcd0c66469aa271a61ad114693d02455"
+QUESTION = "編集前に、何を確認しますか。"
+ANSWER = "承認を取得し、日付を記録します。"
+KNOWN_QUOTE = "承認を取得"
+REASON = "対象の点を確認しました。"
+
+
+class FakeClient:
+    def __init__(self, rows=(), *, raw=None, model=MODEL, stop_reason="end_turn", error=None):
+        self.raw = json.dumps({"results": list(rows)}, ensure_ascii=False) if raw is None else raw
+        self.calls = []
+        self.error = error
+        self.messages = SimpleNamespace(create=self.create)
+        self.response = SimpleNamespace(
+            model=model,
+            stop_reason=stop_reason,
+            content=[SimpleNamespace(type="text", text=self.raw)],
+            usage=SimpleNamespace(input_tokens=123, output_tokens=37),
+        )
+
+    def create(self, **request):
+        self.calls.append(request)
+        if self.error:
+            raise self.error
+        return self.response
+
+
+def requirement(text="確認する点", *, importance="vital", kind="content"):
+    return {"text": text, "importance": importance, "kind": kind}
+
+
+def judgment(point_id, status, evidence=None):
+    if evidence is None:
+        evidence = [KNOWN_QUOTE] if status in ("fulfilled", "partial") else []
+    return {"id": str(point_id), "evidence": evidence, "reason": REASON, "status": status}
+
+
+def run(client, points, *, answer=ANSWER):
+    result = run_qa_audit(QUESTION, answer, points, client=client)
+    assert len(client.calls) == 1
+    return result
+
+
+def assert_system_unknown(result, point, *, reason=None):
+    row = result["results"][point]
+    assert row["status"] == "unknown" and row["unknown_source"] == "system"
+    assert isinstance(row["reason"], str) and row["reason"]
+    if reason is not None:
+        assert row["reason"] == reason
+
+
+def test_one_structured_request_contains_question_and_all_points_and_exact_prompt():
+    points = [
+        "承認を確認する",
+        requirement("前提を訂正する", importance="okay", kind="premise"),
+        requirement("余分な例を出さない", kind="constraint"),
+    ]
+    client = FakeClient([judgment(0, "fulfilled"), judgment(1, "missing"), judgment(2, "fulfilled", [])])
+    result = run(client, points)
+    request, = client.calls
+    assert request["model"] == MODEL and request["temperature"] == 0 and request["max_tokens"] == 2048
+    assert hashlib.sha256(request["system"].encode("utf-8")).hexdigest() == PROMPT_SHA256
+    message, = request["messages"]
+    assert message["role"] == "user"
+    assert json.loads(message["content"]) == {
+        "contract": CONTRACT,
+        "question": QUESTION,
+        "answer": ANSWER,
+        "requirements": [
+            {"id": "0", "text": points[0], "kind": "content"},
+            {"id": "1", "text": points[1]["text"], "kind": "premise"},
+            {"id": "2", "text": points[2]["text"], "kind": "constraint"},
+        ],
+    }
+    schema = request["output_config"]["format"]["schema"]
+    assert schema["type"] == "object" and schema["required"] == ["results"]
+    assert set(schema["properties"]) == {"results"}
+    entries = schema["properties"]["results"]
+    assert entries["type"] == "array"
+    assert set(entries["items"]["required"]) == {"id", "evidence", "reason", "status"}
+    assert set(entries["items"]["properties"]["status"]["enum"]) == {"fulfilled", "partial", "missing", "unknown"}
+    assert result["contract"] == CONTRACT and result["drift_rule"] == "v0"
+    assert result["raw_response"] == client.raw
+    assert result["usage"]["input_tokens"] == 123 and result["usage"]["output_tokens"] == 37
+    assert {"S", "delta_e", "ΔE", "quality_score", "legacy_metrics", "missing_kind", "C"}.isdisjoint(result)
+    first, second, third = result["results"]
+    assert (first["text"], first["importance"], first["kind"]) == (points[0], "vital", "content")
+    assert (second["text"], second["importance"], second["kind"]) == (points[1]["text"], "okay", "premise")
+    assert (third["text"], third["importance"], third["kind"]) == (points[2]["text"], "vital", "constraint")
+    assert third["evidence"] == [] and third["status"] == "fulfilled"
+
+
+def test_statuses_and_denominators_in_each_importance_group():
+    statuses = ("fulfilled", "partial", "missing", "unknown")
+    points = [requirement(f"{importance}-{status}", importance=importance)
+              for importance in ("vital", "okay") for status in statuses]
+    rows = [judgment(index, status) for index, status in enumerate(statuses * 2)]
+    result = run(FakeClient(rows), points)
+    assert [row["status"] for row in result["results"]] == list(statuses * 2)
+    assert [row["unknown_source"] for row in result["results"]] == [None, None, None, "model"] * 2
+    for importance in ("vital", "okay"):
+        assert result[f"{importance}_total"] == 4
+        assert result[f"{importance}_coverage"] == pytest.approx(0.375)
+        for status in statuses:
+            assert result[f"{importance}_{status}"] == 1
+    assert result["drift_level"] is None and result["verdict"] == "degraded"
+    assert all("missing_kind" not in row for row in result["results"])
+
+
+def test_quote_matches_after_stripping_only_markdown_and_unicode_whitespace():
+    answer = "## **承認 _を_**\n　\x60取得\x60\t~~します~~。"
+    quote = "#承 認を**取得**\u2003します"
+    result = run(FakeClient([judgment(0, "fulfilled", [quote])]), ["承認を確かめる"], answer=answer)
+    row, = result["results"]
+    assert row["status"] == "fulfilled" and row["evidence"] == [quote]
+
+
+@pytest.mark.parametrize(
+    "kind,status,evidence,expected",
+    [
+        ("constraint", "fulfilled", [], "fulfilled"),
+        ("content", "fulfilled", [], "unknown"),
+        ("premise", "fulfilled", [], "unknown"),
+        ("constraint", "partial", [], "unknown"),
+        ("content", "partial", [], "unknown"),
+        ("premise", "partial", [], "unknown"),
+        ("constraint", "missing", [], "unknown"),
+        ("constraint", "missing", [KNOWN_QUOTE], "missing"),
+        ("content", "missing", [], "missing"),
+        ("premise", "missing", [], "missing"),
+        ("content", "fulfilled", ["＊＊"], "unknown"),
+        ("content", "fulfilled", ["** \n　_\x60"], "unknown"),
+        ("content", "fulfilled", ["承認を、取得"], "unknown"),
+        ("content", "fulfilled", [KNOWN_QUOTE, "架空の引用"], "unknown"),
+    ],
+)
+def test_evidence_rules(kind, status, evidence, expected):
+    client = FakeClient([judgment(0, status, evidence), judgment(1, "fulfilled")])
+    result = run(client, [requirement(kind=kind), requirement("有効な隣の点")])
+    assert result["results"][0]["status"] == expected
+    assert result["results"][1]["status"] == "fulfilled"
+    if expected == "unknown":
+        assert_system_unknown(result, 0)
+        assert result["raw_response"] == client.raw
+
+
+def test_missing_and_duplicate_result_id_only_invalidate_their_own_points():
+    missing_id = judgment(2, "fulfilled")
+    del missing_id["id"]
+    client = FakeClient([judgment(0, "fulfilled"), judgment(1, "fulfilled"), judgment(1, "missing"),
+                         missing_id, judgment(3, "partial"), judgment(99, "fulfilled")])
+    result = run(client, [f"点 {index}" for index in range(4)])
+    assert [row["status"] for row in result["results"]] == ["fulfilled", "unknown", "unknown", "partial"]
+    assert_system_unknown(result, 1, reason="duplicate_result_id")
+    assert_system_unknown(result, 2, reason="missing_result_id")
+    assert any(row.get("id") == "99" for row in result["discarded_results"])
+    assert result["raw_response"] == client.raw
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "accept"},
+        {"status": 2},
+        {"reason": None},
+        {"evidence": KNOWN_QUOTE},
+        {"evidence": [0]},
+        {"extra": "not allowed"},
+    ],
+)
+def test_malformed_row_only_invalidates_corresponding_point(overrides):
+    client = FakeClient([judgment(0, "fulfilled"), {**judgment(1, "fulfilled"), **overrides}])
+    result = run(client, ["有効な点", "形式が崩れた点"])
+    assert result["results"][0]["status"] == "fulfilled"
+    assert_system_unknown(result, 1)
+    assert result["raw_response"] == client.raw
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"error": OSError("offline simulated transport failure")}, "api_error"),
+        ({"model": "wrong-model"}, "model_mismatch"),
+        ({"stop_reason": "max_tokens"}, "incomplete_or_refused"),
+        ({"raw": "{broken"}, "invalid_json"),
+        ({"raw": '{"results":{}}'}, "invalid_output_schema"),
+    ],
+)
+def test_whole_unusable_response_invalidates_all_points(options, reason):
+    client = FakeClient([judgment(0, "fulfilled"), judgment(1, "fulfilled")], **options)
+    result = run(client, [requirement("必須"), requirement("補足", importance="okay")])
+    for point in range(2):
+        assert_system_unknown(result, point, reason=reason)
+    assert result["drift_level"] is None and result["verdict"] == "degraded"
+    if "error" not in options:
+        assert result["raw_response"] == client.raw
+        assert result["usage"]["input_tokens"] == 123
+
+
+def test_guideline_excess_leaves_valid_status_and_is_recorded():
+    long_quote = "確" * 81
+    long_reason = "由" * 61
+    row = {**judgment(0, "fulfilled", [long_quote, "保管", "承認"]), "reason": long_reason}
+    client = FakeClient([row])
+    result = run(client, ["有効な要件"], answer=f"{long_quote}。承認を保管する。")
+    assert result["results"][0]["status"] == "fulfilled"
+    assert result["results"][0]["evidence"] == row["evidence"]
+    assert result["results"][0]["reason"] == long_reason
+    assert len({warning["code"] for warning in result["guideline_violations"] if warning["id"] == "0"}) >= 3
+
+
+@pytest.mark.parametrize(
+    "kinds_statuses,drift,verdict",
+    [
+        ([("premise", "missing"), ("content", "unknown")], None, "degraded"),
+        ([("premise", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
+        ([("constraint", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
+        ([("content", "missing"), ("content", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
+        ([("content", "missing"), ("premise", "fulfilled")], "heavy", "rewrite"),
+        ([("content", "missing"), ("content", "fulfilled")], "light", "rewrite"),
+        ([("content", "partial")], "light", "rewrite"),
+        ([("content", "fulfilled"), ("premise", "fulfilled")], "none", "accept"),
+    ],
+)
+def test_drift_rule_and_verdict(kinds_statuses, drift, verdict):
+    points = [requirement(f"必須 {index}", kind=kind) for index, (kind, _) in enumerate(kinds_statuses)]
+    rows = [judgment(index, status, [KNOWN_QUOTE] if kind == "constraint" and status == "missing" else None)
+            for index, (kind, status) in enumerate(kinds_statuses)]
+    result = run(FakeClient(rows), points)
+    assert result["drift_level"] == drift and result["verdict"] == verdict
+    assert result["okay_total"] == 0 and result["okay_coverage"] is None
+
+
+def test_okay_missing_partial_unknown_and_absent_vital_group_do_not_affect_drift():
+    points = [requirement(f"補足 {i}", importance="okay", kind=kind)
+              for i, kind in enumerate(("premise", "content", "constraint"))]
+    client = FakeClient([judgment(0, "missing"), judgment(1, "partial"), judgment(2, "unknown")])
+    result = run(client, points)
+    assert result["vital_total"] == 0 and result["vital_coverage"] is None
+    assert result["okay_total"] == 3 and result["okay_coverage"] == pytest.approx(1 / 6)
+    assert result["drift_level"] == "none" and result["verdict"] == "accept"
