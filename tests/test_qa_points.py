@@ -6,13 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from ugh_audit import _semantic_qa_points_v1 as generator
 from ugh_audit.qa_audit import run_qa_audit
 from ugh_audit.qa_points import generate_qa_points
 
 
 QUESTION = "移転の　理由と\n時期は？"
 MODEL = "claude-sonnet-4-6"
-PROMPT_SHA = "563f6dc368eaea2f7af0b28055c2a5c462a02fac2bd51e890712fbc3c8506d49"
+PROMPT_SHA = "a811444f1ddd4af1ca98573ad38685bfcf5dd0b7adedcb6da1c5c5ecd3737325"
 POINT = {"text": "移転の理由を述べる", "kind": "content", "importance": "vital", "asked": "移転の理由"}
 
 
@@ -34,6 +35,10 @@ class Client:
             content=[SimpleNamespace(type="text", text=self.raw)],
             usage=SimpleNamespace(input_tokens=50, output_tokens=32),
         )
+
+
+def test_generator_prompt_matches_version_02_digest():
+    assert generator.PROMPT_SHA256 == hashlib.sha256(generator.SYSTEM.encode("utf-8")).hexdigest() == PROMPT_SHA
 
 
 def test_only_the_question_is_sent_and_generated_points_are_accepted_by_audit():

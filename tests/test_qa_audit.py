@@ -92,7 +92,7 @@ def test_one_structured_request_contains_question_and_all_points_and_exact_promp
     assert entries["type"] == "array"
     assert set(entries["items"]["required"]) == {"id", "evidence", "reason", "status"}
     assert set(entries["items"]["properties"]["status"]["enum"]) == {"fulfilled", "partial", "missing", "unknown"}
-    assert result["contract"] == CONTRACT and result["drift_rule"] == "v0.1"
+    assert result["contract"] == CONTRACT and result["drift_rule"] == "v0.2"
     assert result["raw_response"] == client.raw
     assert result["usage"]["input_tokens"] == 123 and result["usage"]["output_tokens"] == 37
     assert {"S", "delta_e", "ΔE", "quality_score", "legacy_metrics", "missing_kind", "C"}.isdisjoint(result)
@@ -116,7 +116,8 @@ def test_statuses_and_denominators_in_each_importance_group():
         assert result[f"{importance}_coverage"] == pytest.approx(0.375)
         for status in statuses:
             assert result[f"{importance}_{status}"] == 1
-    assert result["drift_level"] is None and result["verdict"] == "degraded"
+    assert result["drift_level"] == "light" and result["verdict"] == "rewrite"
+    assert result["drift_level_is_lower_bound"] is True
     assert all("missing_kind" not in row for row in result["results"])
 
 
@@ -205,6 +206,7 @@ def test_whole_unusable_response_invalidates_all_points(options, reason):
     for point in range(2):
         assert_system_unknown(result, point, reason=reason)
     assert result["drift_level"] is None and result["verdict"] == "degraded"
+    assert result["drift_level_is_lower_bound"] is False
     if "error" not in options:
         assert result["raw_response"] == client.raw
         assert result["usage"]["input_tokens"] == 123
@@ -223,31 +225,63 @@ def test_guideline_excess_leaves_valid_status_and_is_recorded():
 
 
 @pytest.mark.parametrize(
-    "kinds_statuses,drift,verdict",
+    "kinds_statuses,drift,verdict,lower_bound",
     [
-        ([("premise", "missing"), ("content", "unknown")], "heavy", "rewrite"),
-        ([("constraint", "missing"), ("content", "unknown")], "heavy", "rewrite"),
-        ([("content", "missing"), ("content", "missing"), ("content", "unknown")], "heavy", "rewrite"),
-        ([("content", "missing"), ("constraint", "unknown")], "heavy", "rewrite"),
-        ([("content", "missing"), ("content", "unknown")], None, "degraded"),
-        ([("content", "partial"), ("content", "unknown")], None, "degraded"),
-        ([("content", "unknown")], None, "degraded"),
-        ([("premise", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
-        ([("constraint", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
-        ([("content", "missing"), ("content", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
-        ([("content", "missing"), ("premise", "fulfilled")], "heavy", "rewrite"),
-        ([("content", "missing"), ("content", "fulfilled")], "light", "rewrite"),
-        ([("content", "partial")], "light", "rewrite"),
-        ([("content", "fulfilled"), ("premise", "fulfilled")], "none", "accept"),
+        ([("premise", "missing"), ("content", "unknown")], "heavy", "rewrite", False),
+        ([("constraint", "missing"), ("content", "unknown")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("content", "missing"), ("content", "unknown")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("constraint", "unknown")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("content", "unknown")], "light", "rewrite", True),
+        ([("content", "partial"), ("content", "unknown")], "light", "rewrite", True),
+        ([("content", "unknown")], None, "degraded", False),
+        ([("premise", "missing"), ("content", "fulfilled")], "heavy", "rewrite", False),
+        ([("constraint", "missing"), ("content", "fulfilled")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("content", "missing"), ("content", "fulfilled")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("premise", "fulfilled")], "heavy", "rewrite", False),
+        ([("content", "missing"), ("content", "fulfilled")], "light", "rewrite", False),
+        ([("content", "partial")], "light", "rewrite", False),
+        ([("content", "fulfilled"), ("premise", "fulfilled")], "none", "accept", False),
     ],
 )
-def test_drift_rule_and_verdict(kinds_statuses, drift, verdict):
+def test_drift_rule_and_verdict(kinds_statuses, drift, verdict, lower_bound):
     points = [requirement(f"必須 {index}", kind=kind) for index, (kind, _) in enumerate(kinds_statuses)]
     rows = [judgment(index, status, [KNOWN_QUOTE] if kind == "constraint" and status == "missing" else None)
             for index, (kind, status) in enumerate(kinds_statuses)]
     result = run(FakeClient(rows), points)
     assert result["drift_level"] == drift and result["verdict"] == verdict
+    assert result["drift_level_is_lower_bound"] is lower_bound
     assert result["okay_total"] == 0 and result["okay_coverage"] is None
+
+
+@pytest.mark.parametrize("status,drift,lower_bound", [
+    ("missing", "light", True),
+    ("partial", "light", True),
+    ("fulfilled", None, False),
+    ("unknown", None, False),
+])
+@pytest.mark.parametrize("source", ["model", "system"])
+def test_unresolved_vital_point_and_another_judgment(status, drift, lower_bound, source):
+    first = judgment(0, "unknown") if source == "model" else judgment(0, "fulfilled", ["無い引用"])
+    points = [requirement("未確定の点"), requirement("別の点")]
+    result = run(FakeClient([first, judgment(1, status)]), points)
+    assert result["results"][0]["unknown_source"] == source
+    assert result["drift_level"] == drift
+    assert result["drift_level_is_lower_bound"] is lower_bound
+    assert result["verdict"] == ("rewrite" if drift else "degraded")
+
+
+@pytest.mark.parametrize("kind,importance,lower_bound", [
+    ("constraint", "vital", True),
+    ("premise", "vital", True),
+    ("content", "okay", False),
+    ("constraint", "okay", False),
+])
+def test_only_unresolved_vital_points_make_light_a_lower_bound(kind, importance, lower_bound):
+    points = [requirement("不足"), requirement("満たす"), requirement("保留", kind=kind, importance=importance)]
+    rows = [judgment(0, "missing"), judgment(1, "fulfilled"), judgment(2, "unknown")]
+    result = run(FakeClient(rows), points)
+    assert result["drift_level"] == "light"
+    assert result["drift_level_is_lower_bound"] is lower_bound
 
 
 def test_okay_missing_partial_unknown_and_absent_vital_group_do_not_affect_drift():
@@ -258,6 +292,7 @@ def test_okay_missing_partial_unknown_and_absent_vital_group_do_not_affect_drift
     assert result["vital_total"] == 0 and result["vital_coverage"] is None
     assert result["okay_total"] == 3 and result["okay_coverage"] == pytest.approx(1 / 6)
     assert result["drift_level"] == "none" and result["verdict"] == "accept"
+    assert result["drift_level_is_lower_bound"] is False
 
 
 @pytest.mark.parametrize("blank", ["", " 　\n\t"])
