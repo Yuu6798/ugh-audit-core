@@ -48,15 +48,14 @@ def _counters(results: list[dict]) -> dict:
 
 def _drift_level(results: list[dict]) -> str | None:
     vital = [row for row in results if row["importance"] == "vital"]
-    if any(row["status"] == "unknown" for row in vital):
-        return None
-
     missing = [row for row in vital if row["status"] == "missing"]
     if any(row["kind"] in ("premise", "constraint") for row in missing):
         return "heavy"
     content_count = sum(row["kind"] == "content" for row in vital)
     if len(missing) >= 2 or (len(missing) == 1 and content_count == 1):
         return "heavy"
+    if any(row["status"] == "unknown" for row in vital):
+        return None
     if missing or any(row["status"] == "partial" for row in vital):
         return "light"
     return "none"
@@ -80,6 +79,6 @@ def run_qa_audit(question, answer, requirements, *, client=None) -> dict:
     results = judged["results"]
     drift = _drift_level(results)
     return {
-        "contract": CONTRACT, "drift_rule": "v0", "drift_level": drift, "verdict": _VERDICTS[drift],
+        "contract": CONTRACT, "drift_rule": "v0.1", "drift_level": drift, "verdict": _VERDICTS[drift],
         **_counters(results), **judged,
     }

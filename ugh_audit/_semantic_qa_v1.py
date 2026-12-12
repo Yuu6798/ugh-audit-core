@@ -109,6 +109,12 @@ def _validate_point(requirement: dict, item: dict, answer: str) -> tuple[dict, l
         return _unknown(requirement, "invalid_result_schema"), []
 
     diagnostics = _length_diagnostics(requirement["id"], evidence, reason)
+    for index, quote in enumerate(evidence):
+        if not quote.strip():
+            diagnostics.append({
+                "id": requirement["id"], "code": "empty_evidence_removed", "evidence_index": index,
+            })
+    evidence = [quote for quote in evidence if quote.strip()]
     constraint = requirement["kind"] == "constraint"
     needs_evidence = status == "partial" or (status == "fulfilled" and not constraint) or (
         status == "missing" and constraint
@@ -154,33 +160,28 @@ def _reconcile_points(requirements: list[dict], items: list, answer: str) -> dic
     return {"results": results, "discarded_results": discarded, "guideline_violations": diagnostics}
 
 
-def judge(client, question: str, answer: str, requirements: list[dict]) -> dict:
-    """Request all points together and preserve the response before validating it."""
+def request_qa_json(client, request: dict, *, system: str, max_tokens: int,
+                    output_config: dict) -> tuple[dict, dict | None]:
+    """Send one structured QA request and keep provider metadata even on failure."""
     start = time.perf_counter()
     metadata = {
         "api_called": False, "requested_model": MODEL, "returned_model": None, "stop_reason": None,
         "raw_response": None, "usage": _usage(None), "request_id": None, "http_status": None,
     }
     if client is None:
-        return _whole_failure(requirements, "semantic_checker_unavailable", metadata)
+        return {**metadata, "response_error": "semantic_checker_unavailable", "elapsed_ms": 0.0}, None
 
-    request = {
-        "contract": CONTRACT,
-        "question": question,
-        "answer": answer,
-        "requirements": [{name: row[name] for name in ("id", "text", "kind")} for row in requirements],
-    }
     metadata["api_called"] = True
     try:
         message = client.messages.create(
-            model=MODEL, temperature=TEMPERATURE, max_tokens=MAX_TOKENS, system=SYSTEM,
-            output_config=OUTPUT_CONFIG,
+            model=MODEL, temperature=TEMPERATURE, max_tokens=max_tokens, system=system,
+            output_config=output_config,
             messages=[{"role": "user", "content": json.dumps(request, ensure_ascii=False)}],
         )
     except Exception as error:  # A provider failure leaves every point unverified.
         metadata.update(_error_metadata(error), error_type=type(error).__name__,
                         elapsed_ms=round((time.perf_counter() - start) * 1000, 3))
-        return _whole_failure(requirements, "api_error", metadata)
+        return {**metadata, "response_error": "api_error"}, None
 
     blocks = getattr(message, "content", None)
     text_blocks = [
@@ -194,17 +195,35 @@ def judge(client, question: str, answer: str, requirements: list[dict]) -> dict:
         elapsed_ms=round((time.perf_counter() - start) * 1000, 3),
     )
     if metadata["returned_model"] != MODEL:
-        return _whole_failure(requirements, "model_mismatch", metadata)
+        return {**metadata, "response_error": "model_mismatch"}, None
     if metadata["stop_reason"] != "end_turn":
-        return _whole_failure(requirements, "incomplete_or_refused", metadata)
+        return {**metadata, "response_error": "incomplete_or_refused"}, None
     if not text_blocks or len(text_blocks) != len(blocks):
-        return _whole_failure(requirements, "invalid_content", metadata)
+        return {**metadata, "response_error": "invalid_content"}, None
 
     try:
         value = json.loads(metadata["raw_response"], object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
-        return _whole_failure(requirements, "invalid_json", metadata)
-    if not isinstance(value, dict) or set(value) != {"results"} or not isinstance(value["results"], list):
+        return {**metadata, "response_error": "invalid_json"}, None
+    if not isinstance(value, dict):
+        return {**metadata, "response_error": "invalid_output_schema"}, None
+    return {**metadata, "response_error": None}, value
+
+
+def judge(client, question: str, answer: str, requirements: list[dict]) -> dict:
+    """Request all points together and preserve the response before validating it."""
+    request = {
+        "contract": CONTRACT,
+        "question": question,
+        "answer": answer,
+        "requirements": [{name: row[name] for name in ("id", "text", "kind")} for row in requirements],
+    }
+    metadata, value = request_qa_json(
+        client, request, system=SYSTEM, max_tokens=MAX_TOKENS, output_config=OUTPUT_CONFIG,
+    )
+    if value is None:
+        return _whole_failure(requirements, metadata["response_error"], metadata)
+    if set(value) != {"results"} or not isinstance(value["results"], list):
         return _whole_failure(requirements, "invalid_output_schema", metadata)
 
-    return {**metadata, "response_error": None, **_reconcile_points(requirements, value["results"], answer)}
+    return {**metadata, **_reconcile_points(requirements, value["results"], answer)}

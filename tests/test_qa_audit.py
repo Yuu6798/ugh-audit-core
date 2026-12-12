@@ -92,7 +92,7 @@ def test_one_structured_request_contains_question_and_all_points_and_exact_promp
     assert entries["type"] == "array"
     assert set(entries["items"]["required"]) == {"id", "evidence", "reason", "status"}
     assert set(entries["items"]["properties"]["status"]["enum"]) == {"fulfilled", "partial", "missing", "unknown"}
-    assert result["contract"] == CONTRACT and result["drift_rule"] == "v0"
+    assert result["contract"] == CONTRACT and result["drift_rule"] == "v0.1"
     assert result["raw_response"] == client.raw
     assert result["usage"]["input_tokens"] == 123 and result["usage"]["output_tokens"] == 37
     assert {"S", "delta_e", "ΔE", "quality_score", "legacy_metrics", "missing_kind", "C"}.isdisjoint(result)
@@ -225,7 +225,13 @@ def test_guideline_excess_leaves_valid_status_and_is_recorded():
 @pytest.mark.parametrize(
     "kinds_statuses,drift,verdict",
     [
-        ([("premise", "missing"), ("content", "unknown")], None, "degraded"),
+        ([("premise", "missing"), ("content", "unknown")], "heavy", "rewrite"),
+        ([("constraint", "missing"), ("content", "unknown")], "heavy", "rewrite"),
+        ([("content", "missing"), ("content", "missing"), ("content", "unknown")], "heavy", "rewrite"),
+        ([("content", "missing"), ("constraint", "unknown")], "heavy", "rewrite"),
+        ([("content", "missing"), ("content", "unknown")], None, "degraded"),
+        ([("content", "partial"), ("content", "unknown")], None, "degraded"),
+        ([("content", "unknown")], None, "degraded"),
         ([("premise", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
         ([("constraint", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
         ([("content", "missing"), ("content", "missing"), ("content", "fulfilled")], "heavy", "rewrite"),
@@ -252,3 +258,24 @@ def test_okay_missing_partial_unknown_and_absent_vital_group_do_not_affect_drift
     assert result["vital_total"] == 0 and result["vital_coverage"] is None
     assert result["okay_total"] == 3 and result["okay_coverage"] == pytest.approx(1 / 6)
     assert result["drift_level"] == "none" and result["verdict"] == "accept"
+
+
+@pytest.mark.parametrize("blank", ["", " 　\n\t"])
+def test_empty_evidence_is_removed_and_original_response_is_preserved(blank):
+    client = FakeClient([judgment(0, "fulfilled", [KNOWN_QUOTE, blank])])
+    result = run(client, ["確認する"])
+    assert result["results"][0]["evidence"] == [KNOWN_QUOTE]
+    assert result["results"][0]["status"] == "fulfilled"
+    assert result["raw_response"] == client.raw
+    assert result["guideline_violations"] == [
+        {"id": "0", "code": "empty_evidence_removed", "evidence_index": 1}
+    ]
+
+
+def test_removing_only_blanks_still_enforces_required_evidence():
+    client = FakeClient([judgment(0, "fulfilled", ["", "　"]), judgment(1, "fulfilled", ["\n"])])
+    result = run(client, ["中身", requirement(kind="constraint")])
+    assert_system_unknown(result, 0, reason="missing_evidence")
+    assert result["results"][1]["status"] == "fulfilled"
+    assert result["results"][1]["evidence"] == []
+    assert len(result["guideline_violations"]) == 3
