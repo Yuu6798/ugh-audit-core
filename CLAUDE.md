@@ -199,6 +199,7 @@ https://ugh-audit-core-production.up.railway.app
 | Agensi無料掲載パッケージ | [`marketplace/agensi`](marketplace/agensi) |
 | 検証結果 (HA48 / HA20 / baseline) | [`docs/validation.md`](docs/validation.md) |
 | schema 4 の検証・移行・保存証拠 | [`docs/instruction_coverage_v4_validation.md`](docs/instruction_coverage_v4_validation.md) |
+| 質問と回答の監査（実験的） | [`docs/qa_core_coverage.md`](docs/qa_core_coverage.md) |
 | Self-Audit 実験 (Claude 出力の proxy 測定) | [`docs/self_audit_experiment.md`](docs/self_audit_experiment.md) |
 | メタデータパイプライン (metadata_generator / soft_rescue / computed_ai_draft) | [`docs/metadata_pipeline.md`](docs/metadata_pipeline.md) |
 | grv 因果構造損失 (drift / dispersion / collapse) | [`docs/grv_design.md`](docs/grv_design.md) |

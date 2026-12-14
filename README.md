@@ -204,6 +204,7 @@ Swagger・OpenAPI・MCPの発見も招待認証が必要で、匿名の確認用
 |---|---|
 | schema 4の判定契約 | [要件別意味照合](docs/semantic_matching_v2.md) |
 | 現行の検証・移行・保存証拠 | [schema 4の検証](docs/instruction_coverage_v4_validation.md) |
+| 回答の抜けや明らかな事実の誤りの確認 | [質問と回答の監査（実験的）](docs/qa_core_coverage.md) |
 | AI生成要件の扱い | [メタデータパイプライン](docs/metadata_pipeline.md) |
 | 旧HA48・HA20の結果と限界 | [旧評価記録](docs/validation.md) |
 | 旧HA48の版と数値の対応 | [スナップショット履歴](docs/ha48_snapshot_versions.md) |
