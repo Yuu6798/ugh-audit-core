@@ -7,7 +7,7 @@ from contextlib import nullcontext
 
 from ._semantic_http import AnthropicHTTP
 from ._semantic_qa_v3 import CONTRACT, judge
-from .qa_audit import _VERDICTS, _counters, _drift_level, _normalize_requirements
+from .qa_audit import _counters, _decision, _normalize_requirements
 from .semantic_matching import MATCHING_TIMEOUT_SECONDS
 
 
@@ -20,14 +20,14 @@ def run_qa_audit_v3(question, answer, requirements, *, client=None) -> dict:
     with (AnthropicHTTP(key, timeout=MATCHING_TIMEOUT_SECONDS) if key else nullcontext(client)) as provider:
         judged = judge(provider, question, answer, points)
 
-    drift = _drift_level(judged["results"])
+    drift, verdict = _decision(judged)
     counts = _counters(judged["results"])
     return {
         "contract": CONTRACT,
         "drift_rule": "v0.2",
         "drift_level": drift,
         "drift_level_is_lower_bound": drift == "light" and counts["vital_unknown"] > 0,
-        "verdict": "rewrite" if judged["factual_error_count"] else _VERDICTS[drift],
+        "verdict": verdict,
         **counts,
         **judged,
     }

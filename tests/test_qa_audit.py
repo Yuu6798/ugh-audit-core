@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 from ugh_audit.qa_audit import run_qa_audit
+from ugh_audit.qa_audit_v2 import run_qa_audit_v2
+from ugh_audit.qa_audit_v3 import run_qa_audit_v3
+from ugh_audit.qa_audit_v4 import run_qa_audit_v4
 
 
 CONTRACT = "qa_core_coverage_v1"
@@ -210,6 +213,44 @@ def test_whole_unusable_response_invalidates_all_points(options, reason):
     if "error" not in options:
         assert result["raw_response"] == client.raw
         assert result["usage"]["input_tokens"] == 123
+
+
+@pytest.mark.parametrize("audit,extra", [
+    (run_qa_audit, {}),
+    (run_qa_audit_v2, {"factual_errors": []}),
+    (run_qa_audit_v3, {"fact_checks": []}),
+    (run_qa_audit_v4, {"fact_checks": []}),
+])
+@pytest.mark.parametrize("points", [
+    pytest.param([], id="empty"),
+    pytest.param([requirement(importance="okay")], id="okay-only"),
+    pytest.param([requirement()], id="vital"),
+])
+@pytest.mark.parametrize("error", [
+    None, "semantic_checker_unavailable", "api_error", "invalid_output_schema",
+])
+def test_whole_response_decision_across_versions(audit, extra, points, error, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    if error == "semantic_checker_unavailable":
+        client = None
+    elif error == "api_error":
+        client = FakeClient(error=OSError("simulated failure"))
+    elif error == "invalid_output_schema":
+        client = FakeClient(raw="{}")
+    else:
+        rows = [judgment(i, "fulfilled") for i in range(len(points))]
+        client = FakeClient(raw=json.dumps({"results": rows, **extra}))
+
+    result = audit(QUESTION, ANSWER, points, client=client)
+    assert result["response_error"] == error
+    assert result["api_called"] is (client is not None)
+    assert result["drift_level_is_lower_bound"] is False
+    if error is None:
+        assert result["verdict"] == "accept" and result["drift_level"] == "none"
+    else:
+        assert result["verdict"] == "degraded" and result["drift_level"] is None
+        for i in range(len(points)):
+            assert_system_unknown(result, i, reason=error)
 
 
 def test_guideline_excess_leaves_valid_status_and_is_recorded():

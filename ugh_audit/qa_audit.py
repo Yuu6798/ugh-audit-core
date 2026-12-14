@@ -61,6 +61,14 @@ def _drift_level(results: list[dict]) -> str | None:
     return "none"
 
 
+def _decision(judged: dict) -> tuple[str | None, str]:
+    """A failed response cannot establish coverage, even with no vital points."""
+    if judged["response_error"] is not None:
+        return None, "degraded"
+    drift = _drift_level(judged["results"])
+    return drift, "rewrite" if judged.get("factual_error_count") else _VERDICTS[drift]
+
+
 def run_qa_audit(question, answer, requirements, *, client=None) -> dict:
     """Audit one answer in one request, keeping the prior audit contract separate."""
     if not isinstance(question, str) or not isinstance(answer, str):
@@ -76,11 +84,10 @@ def run_qa_audit(question, answer, requirements, *, client=None) -> dict:
     else:
         judged = judge(client, question, answer, points)
 
-    results = judged["results"]
-    drift = _drift_level(results)
-    counts = _counters(results)
+    drift, verdict = _decision(judged)
+    counts = _counters(judged["results"])
     return {
         "contract": CONTRACT, "drift_rule": "v0.2", "drift_level": drift,
         "drift_level_is_lower_bound": drift == "light" and counts["vital_unknown"] > 0,
-        "verdict": _VERDICTS[drift], **counts, **judged,
+        "verdict": verdict, **counts, **judged,
     }
